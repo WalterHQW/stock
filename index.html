@@ -186,28 +186,60 @@ function yahooSymbol(row) {
 
 async function refreshPrices() {
   const statusEl = document.getElementById('syncStatus');
-  statusEl.textContent = '正在嘗試抓取公開行情（Yahoo Finance 代理）…';
-  let okCount = 0;
+  statusEl.textContent = '正在抓取公開行情（多代理備援中）…';
 
-  for (const row of holdings) {
-    if (row.ticker.toUpperCase() === 'SPCX') continue;
-    const sym = yahooSymbol(row);
-    const targetUrl = encodeURIComponent(`https://query1.finance.yahoo.com/v8/finance/chart/${sym}?range=5d&interval=1d`);
-    const proxyUrl = `https://api.allorigins.win/raw?url=${targetUrl}`;
+  const proxies = [
+    (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
+    (u) => `https://corsproxy.io/?${encodeURIComponent(u)}`
+  ];
+
+  async function fetchWithTimeout(url, ms = 5000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
     try {
-      const res = await fetch(proxyUrl, { cache: 'no-store' });
-      if (!res.ok) continue;
-      const json = await res.json();
-      const meta = json?.chart?.result?.[0]?.meta;
-      const px = meta?.regularMarketPrice;
-      if (typeof px === 'number' && px > 0) {
-        row.price = Number(px.toFixed(3));
-        okCount++;
-      }
-    } catch (_) {}
+      return await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  statusEl.textContent = `已完成刷新（成功 ${okCount}/${holdings.length} 檔；其餘可手動填寫價格與股息）· ${new Date().toLocaleTimeString('zh-HK')}`;
+  let okCount = 0;
+  let failCount = 0;
+
+  // 分批併發（每批 4 檔），避免一次打爆代理
+  const batchSize = 4;
+  for (let i = 0; i < holdings.length; i += batchSize) {
+    const batch = holdings.slice(i, i + batchSize);
+    await Promise.all(batch.map(async (row) => {
+      if (String(row.ticker).toUpperCase() === 'SPCX') return;
+      const sym = yahooSymbol(row);
+      const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?range=5d&interval=1d`;
+
+      let updated = false;
+      for (const makeProxy of proxies) {
+        try {
+          const res = await fetchWithTimeout(makeProxy(targetUrl), 5000);
+          if (!res.ok) continue;
+          const json = await res.json();
+          const px = json?.chart?.result?.[0]?.meta?.regularMarketPrice;
+          if (typeof px === 'number' && px > 0) {
+            row.price = Number(px.toFixed(3));
+            okCount++;
+            updated = true;
+            break;
+          }
+        } catch (_) {}
+      }
+      if (!updated) failCount++;
+    }));
+
+    statusEl.textContent = `抓取中… 成功 ${okCount} / 失敗 ${failCount} / 總計 ${holdings.length}`;
+    render();
+  }
+
+  statusEl.textContent =
+    `刷新完成：成功 ${okCount}/${holdings.length} 檔（失敗/略過 ${failCount}，可手動填寫）· ` +
+    new Date().toLocaleTimeString('zh-HK');
   saveAndRender();
 }
 
