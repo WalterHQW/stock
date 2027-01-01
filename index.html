@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>港美股持倉與應收股息追蹤器</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --border: #334155;
+    --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang HK", "Noto Sans TC", sans-serif;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+  h1 { margin: 0; font-size: 1.3rem; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, input, select {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 11px; font-size: 0.85rem;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button.primary { background: var(--accent); color: #0f172a; border-color: var(--accent); }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .kpi .label { font-size: 0.78rem; color: var(--muted); }
+  .kpi .val { font-size: 1.25rem; font-weight: 700; margin-top: 4px; }
+  .kpi .sub { font-size: 0.75rem; color: var(--muted); margin-top: 3px; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 14px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+  th, td { border-bottom: 1px solid var(--border); padding: 8px 6px; text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; }
+  td input { width: 86px; padding: 4px 6px; font-size: 0.8rem; }
+  td input.date-in { width: 112px; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
+  .b-recv { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); }
+  .b-up { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.4); }
+  .b-paid { background: rgba(34,197,94,0.16); color: #86efac; border: 1px solid rgba(34,197,94,0.4); }
+  .b-none { background: rgba(148,163,184,0.15); color: var(--muted); }
+  .note { font-size: 0.78rem; color: var(--muted); line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>港美股持倉與應收股息追蹤器</h1>
+      <div class="note" id="syncStatus">尚未同步報價 · 應收股息判定：除息日 ≤ 今日 &lt; 派息日</div>
+    </div>
+    <div class="toolbar">
+      <label class="note">USD/HKD <input id="fxRate" type="number" step="0.01" value="7.78" style="width:76px" onchange="saveAndRender()"></label>
+      <label class="note">美股預扣稅% <input id="usTax" type="number" step="1" value="30" style="width:62px" onchange="saveAndRender()"></label>
+      <button class="primary" onclick="refreshPrices()">刷新報價</button>
+      <button onclick="addHolding()">+ 新增持倉</button>
+      <button onclick="exportJson()">匯出 JSON</button>
+      <button onclick="resetDefault()">重設預設清單</button>
+    </div>
+  </header>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="label">持倉總市值（HKD）</div>
+      <div class="val" id="kpiTotalHkd">HK$0.00</div>
+      <div class="sub" id="kpiSplit">港股 0 · 美股 0</div>
+    </div>
+    <div class="kpi">
+      <div class="label">應收股息（除息後未派發，HKD）</div>
+      <div class="val" id="kpiReceivableHkd" style="color:var(--warn)">HK$0.00</div>
+      <div class="sub" id="kpiReceivableCount">0 筆在途股息</div>
+    </div>
+    <div class="kpi">
+      <div class="label">即將除息預估（HKD）</div>
+      <div class="val" id="kpiUpcomingHkd" style="color:var(--accent)">HK$0.00</div>
+      <div class="sub" id="kpiUpcomingCount">0 檔待除息</div>
+    </div>
+    <div class="kpi">
+      <div class="label">已過派息日（參考，HKD）</div>
+      <div class="val" id="kpiPaidHkd" style="color:var(--ok)">HK$0.00</div>
+      <div class="sub" id="kpiStatusNote">可手動核對入帳</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>代號</th><th>市場</th><th>股數</th><th>最新價</th><th>市值(HKD)</th>
+            <th>每股股息(DPS)</th><th>除息日</th><th>派息日</th><th>股息狀態</th>
+            <th>應收淨額(HKD)</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="holdingsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="note">
+    提醒：瀏覽器端抓取公開行情可能受 CORS 或交易所反爬蟲限制（如 403/逾時），非公開上市標的（如 SPCX）需手動填寫價格與股息；實際派息金額以券商／託管行結單為準。
+  </div>
+</div>
+
+<script>
+const STORAGE_KEY = 'hk_us_portfolio_div_v1';
+const DEFAULT_HOLDINGS = [
+  { ticker:'0066', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'0229', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'0579', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'1171', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'1398', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'0098', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'1186', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'1733', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'0941', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'6823', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'0823', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'0062', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'0388', market:'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'TSLA', market:'US', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'SPCX', market:'US', shares:0, price:0, dps:0, exDate:'', payDate:'' },
+  { ticker:'COIN', market:'US', shares:0, price:0, dps:0, exDate:'', payDate:'' }
+];
+
+let holdings = loadHoldings();
+
+function loadHoldings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (raw && Array.isArray(raw.holdings)) {
+      if (raw.fxRate) document.getElementById('fxRate').value = raw.fxRate;
+      if (raw.usTax !== undefined) document.getElementById('usTax').value = raw.usTax;
+      return raw.holdings;
+    }
+  } catch (_) {}
+  return structuredClone(DEFAULT_HOLDINGS);
+}
+
+function saveAndRender() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    fxRate: Number(document.getElementById('fxRate').value) || 7.78,
+    usTax: Number(document.getElementById('usTax').value) || 0,
+    holdings
+  }));
+  render();
+}
+
+function todayHKT() {
+  const now = new Date(Date.now() + 8 * 3600 * 1000);
+  return now.toISOString().slice(0, 10);
+}
+
+function dividendStage(exDate, payDate, today) {
+  if (!exDate || !dpsPositive(exDate, payDate)) return 'none';
+  if (payDate && today >= payDate) return 'paid';
+  if (today >= exDate) return 'receivable';
+  return 'upcoming';
+}
+function dpsPositive(exDate, payDate) { return Boolean(exDate || payDate); }
+
+function toHkd(amount, market, fx) {
+  return market === 'US' ? amount * fx : amount;
+}
+
+function netDividendHkd(row, fx, usTaxRate) {
+  const gross = (Number(row.shares) || 0) * (Number(row.dps) || 0);
+  const taxFactor = row.market === 'US' ? (1 - usTaxRate / 100) : 1;
+  return toHkd(gross * taxFactor, row.market, fx);
+}
+
+function fmtHkd(n) {
+  return 'HK$' + Number(n || 0).toLocaleString('en-HK', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function yahooSymbol(row) {
+  if (row.market === 'HK') {
+    const padded = String(row.ticker).trim().padStart(4, '0');
+    return `${padded}.HK`;
+  }
+  return String(row.ticker).trim().toUpperCase();
+}
+
+async function refreshPrices() {
+  const statusEl = document.getElementById('syncStatus');
+  statusEl.textContent = '正在嘗試抓取公開行情（Yahoo Finance 代理）…';
+  let okCount = 0;
+
+  for (const row of holdings) {
+    if (row.ticker.toUpperCase() === 'SPCX') continue;
+    const sym = yahooSymbol(row);
+    const targetUrl = encodeURIComponent(`https://query1.finance.yahoo.com/v8/finance/chart/${sym}?range=5d&interval=1d`);
+    const proxyUrl = `https://api.allorigins.win/raw?url=${targetUrl}`;
+    try {
+      const res = await fetch(proxyUrl, { cache: 'no-store' });
+      if (!res.ok) continue;
+      const json = await res.json();
+      const meta = json?.chart?.result?.[0]?.meta;
+      const px = meta?.regularMarketPrice;
+      if (typeof px === 'number' && px > 0) {
+        row.price = Number(px.toFixed(3));
+        okCount++;
+      }
+    } catch (_) {}
+  }
+
+  statusEl.textContent = `已完成刷新（成功 ${okCount}/${holdings.length} 檔；其餘可手動填寫價格與股息）· ${new Date().toLocaleTimeString('zh-HK')}`;
+  saveAndRender();
+}
+
+function render() {
+  const fx = Number(document.getElementById('fxRate').value) || 7.78;
+  const usTax = Number(document.getElementById('usTax').value) || 0;
+  const today = todayHKT();
+  const tbody = document.getElementById('holdingsBody');
+  tbody.innerHTML = '';
+
+  let totalHkd = 0, hkCount = 0, usCount = 0;
+  let recvHkd = 0, recvCnt = 0;
+  let upHkd = 0, upCnt = 0;
+  let paidHkd = 0;
+
+  holdings.forEach((row, idx) => {
+    const mvHkd = toHkd((Number(row.shares) || 0) * (Number(row.price) || 0), row.market, fx);
+    totalHkd += mvHkd;
+    if (row.market === 'HK') hkCount++; else usCount++;
+
+    const hasDiv = (Number(row.dps) || 0) > 0 && row.exDate;
+    let stage = 'none', badgeHtml = '<span class="badge b-none">無資料</span>';
+    const netDiv = netDividendHkd(row, fx, usTax);
+
+    if (hasDiv) {
+      if (row.payDate && today >= row.payDate) {
+        stage = 'paid'; paidHkd += netDiv;
+        badgeHtml = '<span class="badge b-paid">已派發</span>';
+      } else if (today >= row.exDate) {
+        stage = 'receivable'; recvHkd += netDiv; recvCnt++;
+        badgeHtml = '<span class="badge b-recv">應收在途</span>';
+      } else {
+        stage = 'upcoming'; upHkd += netDiv; upCnt++;
+        badgeHtml = '<span class="badge b-up">即將除息</span>';
+      }
+    }
+
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${row.ticker}</strong></td>
+      <td>
+        <select onchange="updateField(${idx},'market',this.value)">
+          <option value="HK" ${row.market==='HK'?'selected':''}>HK</option>
+          <option value="US" ${row.market==='US'?'selected':''}>US</option>
+        </select>
+      </td>
+      <td><input type="number" step="1" value="${row.shares}" onchange="updateField(${idx},'shares',Number(this.value)||0)"></td>
+      <td><input type="number" step="0.01" value="${row.price}" onchange="updateField(${idx},'price',Number(this.value)||0)"></td>
+      <td>${fmtHkd(mvHkd)}</td>
+      <td><input type="number" step="0.0001" value="${row.dps}" onchange="updateField(${idx},'dps',Number(this.value)||0)"></td>
+      <td><input class="date-in" type="date" value="${row.exDate||''}" onchange="updateField(${idx},'exDate',this.value)"></td>
+      <td><input class="date-in" type="date" value="${row.payDate||''}" onchange="updateField(${idx},'payDate',this.value)"></td>
+      <td>${badgeHtml}</td>
+      <td>${stage === 'receivable' ? fmtHkd(netDiv) : '-'}</td>
+      <td><button onclick="removeHolding(${idx})">刪除</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  document.getElementById('kpiTotalHkd').textContent = fmtHkd(totalHkd);
+  document.getElementById('kpiSplit').textContent = `港股 ${hkCount} · 美股 ${usCount}`;
+  document.getElementById('kpiReceivableHkd').textContent = fmtHkd(recvHkd);
+  document.getElementById('kpiReceivableCount').textContent = `${recvCnt} 筆在途股息`;
+  document.getElementById('kpiUpcomingHkd').textContent = fmtHkd(upHkd);
+  document.getElementById('kpiUpcomingCount').textContent = `${upCnt} 檔待除息`;
+  document.getElementById('kpiPaidHkd').textContent = fmtHkd(paidHkd);
+}
+
+function updateField(idx, key, val) { holdings[idx][key] = val; saveAndRender(); }
+function removeHolding(idx) { holdings.splice(idx, 1); saveAndRender(); }
+function addHolding() {
+  const t = prompt('輸入代號（例如 0700 或 AAPL）：');
+  if (!t) return;
+  const m = prompt('市場（HK 或 US）：', /^\d+$/.test(t.trim()) ? 'HK' : 'US') || 'HK';
+  holdings.push({ ticker: t.trim().toUpperCase(), market: m.toUpperCase()==='US'?'US':'HK', shares:0, price:0, dps:0, exDate:'', payDate:'' });
+  saveAndRender();
+}
+function resetDefault() {
+  if (!confirm('確定要重設為預設 16 檔清單？')) return;
+  holdings = structuredClone(DEFAULT_HOLDINGS);
+  saveAndRender();
+}
+function exportJson() {
+  const blob = new Blob([JSON.stringify({ fxRate: document.getElementById('fxRate').value, usTax: document.getElementById('usTax').value, holdings }, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `portfolio-dividends-${todayHKT()}.json`;
+  a.click();
+}
+
+render();
+</script>
+</body>
+</html>
